@@ -129,11 +129,27 @@ CREATE TABLE IF NOT EXISTS round_results (
 );
 `;
 
+// Columns added after the first release. CREATE TABLE IF NOT EXISTS won't add them to an
+// existing database, so add any that are missing.
+const ADDED_COLUMNS = [
+  ['users', 'is_bot', 'INTEGER NOT NULL DEFAULT 0'],
+  ['players', 'is_bot', 'INTEGER NOT NULL DEFAULT 0'],
+  ['round_results', 'is_bot', 'INTEGER NOT NULL DEFAULT 0'],
+];
+
+function migrate(db) {
+  for (const [table, col, def] of ADDED_COLUMNS) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+  }
+}
+
 function openDb(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;');
   db.exec(SCHEMA);
+  migrate(db);
 
   const cache = new Map();
   const prep = (sql) => {

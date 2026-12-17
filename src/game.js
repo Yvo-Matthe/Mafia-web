@@ -14,6 +14,8 @@ const CONFIG = {
   maxHourlyLoss: env('MAX_HOURLY_LOSS', 0.1),   // share of a player's net worth others can take per hour
   familyCost: env('FAMILY_COST', 100000),
   familyMax: env('FAMILY_MAX', 10),
+  bots: env('BOTS', 6),                         // AI players in each round
+  botSkill: env('BOT_SKILL', 0.5),              // share of their turns AI players actually use
 };
 
 const HOUR = 3600 * 1000;
@@ -163,8 +165,8 @@ function finishRound(db, round) {
     LEFT JOIN families f ON f.id = p.family_id WHERE p.round_id = ?`, round.id);
   players.sort((a, b) => networth(b) - networth(a));
   players.slice(0, 50).forEach((p, i) => {
-    db.run('INSERT OR REPLACE INTO round_results (round_id, place, name, family, networth, kills) VALUES (?, ?, ?, ?, ?, ?)',
-      round.id, i + 1, p.name, p.family_name, networth(p), p.kills);
+    db.run('INSERT OR REPLACE INTO round_results (round_id, place, name, family, networth, kills, is_bot) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      round.id, i + 1, p.name, p.family_name, networth(p), p.kills, p.is_bot);
   });
   db.run('UPDATE rounds SET finished = 1 WHERE id = ?', round.id);
 }
@@ -172,15 +174,16 @@ function finishRound(db, round) {
 // ---------------------------------------------------------------------------
 // Players
 // ---------------------------------------------------------------------------
-function createPlayer(db, round, userId, name, city, now = Date.now()) {
+function createPlayer(db, round, userId, name, city, now = Date.now(), opts = {}) {
   name = String(name || '').trim();
   if (!/^[A-Za-z0-9 _.'-]{3,20}$/.test(name)) fail('Pick a name of 3 to 20 letters, numbers or spaces.');
   if (!CITIES.includes(city)) fail('Pick a city.');
   if (db.get('SELECT 1 FROM players WHERE round_id = ? AND name = ?', round.id, name)) fail('That name is taken this round.');
-  const cols = ['round_id', 'user_id', 'name', 'city', 'turns', 'turns_at', 'protected_until', 'created_at', ...Object.keys(START_KIT)];
-  const vals = [round.id, userId, name, city, CONFIG.startTurns, now, now + CONFIG.protectionHours * HOUR, now, ...Object.values(START_KIT)];
+  const protectedUntil = opts.bot ? now : now + CONFIG.protectionHours * HOUR;
+  const cols = ['round_id', 'user_id', 'name', 'city', 'turns', 'turns_at', 'protected_until', 'created_at', 'is_bot', ...Object.keys(START_KIT)];
+  const vals = [round.id, userId, name, city, CONFIG.startTurns, now, protectedUntil, now, opts.bot ? 1 : 0, ...Object.values(START_KIT)];
   const info = db.run(`INSERT INTO players (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...vals);
-  addEvent(db, info.lastInsertRowid, `Welcome to the life, ${name}. You're under protection for ${CONFIG.protectionHours} hours: nobody can touch you, and you can't touch anybody.`, now);
+  if (!opts.bot) addEvent(db, info.lastInsertRowid, `Welcome to the life, ${name}. You're under protection for ${CONFIG.protectionHours} hours: nobody can touch you, and you can't touch anybody.`, now);
   return db.get('SELECT * FROM players WHERE id = ?', info.lastInsertRowid);
 }
 
@@ -523,6 +526,7 @@ function requestJoin(db, p, familyId, now = Date.now()) {
   if (p.family_id) fail("You're already in a family.");
   const f = db.get('SELECT * FROM families WHERE id = ? AND round_id = ?', familyId, p.round_id);
   if (!f) fail('No such family.');
+  if (p.is_bot) fail('AI players stay out of families.');
   db.run('INSERT OR IGNORE INTO family_requests (player_id, family_id, created_at) VALUES (?, ?, ?)', p.id, f.id, now);
   addEvent(db, f.boss_id, `${p.name} asked to join the ${f.name} family. Answer on your family page.`, now);
   return `You asked to join the ${f.name} family. The boss will decide.`;
@@ -592,6 +596,7 @@ function postToFamily(db, p, bodyRaw, now = Date.now()) {
 function sendMessage(db, p, to, bodyRaw, now = Date.now()) {
   if (!to || to.round_id !== p.round_id) fail('No such player this round.');
   if (to.id === p.id) fail('Talking to yourself?');
+  if (to.is_bot) fail(`${to.name} is an AI player and doesn't read messages.`);
   const body = String(bodyRaw || '').trim().slice(0, 2000);
   if (!body) fail('Write something first.');
   db.run('INSERT INTO messages (from_id, to_id, body, created_at) VALUES (?, ?, ?, ?)', p.id, to.id, body, now);

@@ -3,9 +3,12 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const express = require('express');
 const G = require('./game');
+const bots = require('./bots');
 const { html, raw, page, ago, duration, qtyInput } = require('./views');
 
 const SESSION_DAYS = 30;
+// Comma-separated usernames that always get the admin page, e.g. ADMIN_USERNAMES=yvo
+const ADMINS = new Set((process.env.ADMIN_USERNAMES || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
@@ -27,6 +30,7 @@ function createApp(db, opts = {}) {
   app.set('trust proxy', 1);
   app.use(express.static(path.join(__dirname, '..', 'public'), { maxAge: '1h' }));
   app.use(express.urlencoded({ extended: false, limit: '20kb' }));
+  app.get('/healthz', (req, res) => res.type('text').send('ok'));
 
   const setCookie = (res, name, value, maxAgeSec) => {
     res.append('Set-Cookie', `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure ? '; Secure' : ''}`);
@@ -45,10 +49,12 @@ function createApp(db, opts = {}) {
     req.ctx = { path: req.path, now };
     db.tx(() => {
       req.ctx.round = G.currentRound(db, now);
+      bots.ensureBots(db, req.ctx.round, now);
       if (cookies.sid) {
         const s = db.get('SELECT * FROM sessions WHERE token = ?', cookies.sid);
         if (s && s.created_at > now - SESSION_DAYS * 86400e3) {
-          req.ctx.user = db.get('SELECT id, username, is_admin FROM users WHERE id = ?', s.user_id);
+          req.ctx.user = db.get('SELECT id, username, is_admin FROM users WHERE id = ? AND is_bot = 0', s.user_id);
+          if (req.ctx.user && ADMINS.has(req.ctx.user.username.toLowerCase())) req.ctx.user.is_admin = 1;
           req.sid = s.token;
         }
       }
@@ -113,7 +119,7 @@ function createApp(db, opts = {}) {
     if (password.length < 6) { flash(res, 'err', 'Use a password of at least 6 characters.'); return res.redirect(303, '/'); }
     if (db.get('SELECT 1 FROM users WHERE username = ?', username)) { flash(res, 'err', 'That username is taken.'); return res.redirect(303, '/'); }
     const salt = crypto.randomBytes(16).toString('hex');
-    const first = !db.get('SELECT 1 FROM users LIMIT 1');
+    const first = !db.get('SELECT 1 FROM users WHERE is_bot = 0 LIMIT 1');
     const info = db.run('INSERT INTO users (username, pass_hash, salt, is_admin, created_at) VALUES (?, ?, ?, ?, ?)',
       username, hashPassword(password, salt), salt, first ? 1 : 0, req.now);
     startSession(res, info.lastInsertRowid, req.now);
@@ -123,7 +129,7 @@ function createApp(db, opts = {}) {
   app.post('/login', (req, res) => {
     const u = db.get('SELECT * FROM users WHERE username = ?', String(req.body.username || '').trim());
     const password = String(req.body.password || '');
-    if (!u || !crypto.timingSafeEqual(Buffer.from(hashPassword(password, u.salt), 'hex'), Buffer.from(u.pass_hash, 'hex'))) {
+    if (!u || u.is_bot || !crypto.timingSafeEqual(Buffer.from(hashPassword(password, u.salt), 'hex'), Buffer.from(u.pass_hash, 'hex'))) {
       flash(res, 'err', 'Wrong username or password.');
       return res.redirect(303, '/');
     }
@@ -165,7 +171,7 @@ function createApp(db, opts = {}) {
         <label>Password <input name="password" type="password" autocomplete="new-password" minlength="6" required></label>
         <button>Create account</button></form>
     </div>
-    ${winners.length ? html`<h2>Last round's winners</h2><ol>${winners.map((w) => html`<li>${w.name}${w.family ? ` (${w.family})` : ''}: ${G.money(w.networth)}</li>`)}</ol>` : ''}
+    ${winners.length ? html`<h2>Last round's winners</h2><ol>${winners.map((w) => html`<li>${w.name}${aiTag(w)}${w.family ? ` (${w.family})` : ''}: ${G.money(w.networth)}</li>`)}</ol>` : ''}
     <p><a href="/guide">How to play</a> · <a href="/turf-war/">Turf War</a>, a single-player real-time side game</p>`;
   }
 
@@ -285,6 +291,8 @@ function createApp(db, opts = {}) {
   // -------------------------------------------------------------------------
   // Players and attacks
   // -------------------------------------------------------------------------
+  const aiTag = (x) => (x.is_bot ? html` <span class="ai" title="AI player">AI</span>` : '');
+
   function roster(roundId) {
     const list = db.all(`SELECT p.*, f.name AS family_name FROM players p LEFT JOIN families f ON f.id = p.family_id WHERE p.round_id = ?`, roundId);
     for (const x of list) x.nw = G.networth(x);
@@ -306,7 +314,7 @@ function createApp(db, opts = {}) {
         else if (p.family_id && x.family_id === p.family_id) tag = html`<span class="muted">family</span>`;
         else if (G.isRevenge(db, p, x, req.now)) tag = html`<a href="/player/${x.id}" class="hot">revenge</a>`;
         else if (inRange) tag = html`<a href="/player/${x.id}" class="hot">in range</a>`;
-        return html`<tr class="${x.id === p.id ? 'me' : ''}"><td>${i + 1}</td><td><a href="/player/${x.id}">${x.name}</a></td><td>${G.rankOf(x.nw)}</td><td class="n">${G.money(x.nw)}</td><td>${x.city}</td><td>${x.family_name ? html`<a href="/family/${x.family_id}">${x.family_name}</a>` : ''}</td><td>${tag}</td></tr>`;
+        return html`<tr class="${x.id === p.id ? 'me' : ''}"><td>${i + 1}</td><td><a href="/player/${x.id}">${x.name}</a>${aiTag(x)}</td><td>${G.rankOf(x.nw)}</td><td class="n">${G.money(x.nw)}</td><td>${x.city}</td><td>${x.family_name ? html`<a href="/family/${x.family_id}">${x.family_name}</a>` : ''}</td><td>${tag}</td></tr>`;
       })}</table>`);
   });
 
@@ -320,15 +328,15 @@ function createApp(db, opts = {}) {
     const maxed = G.hourlyAllowance(db, t, req.now) <= 0;
     const attacks = db.all(`SELECT a.*, pa.name AS attacker, pd.name AS defender FROM attacks a JOIN players pa ON pa.id = a.attacker_id JOIN players pd ON pd.id = a.defender_id
       WHERE (a.attacker_id = ? AND a.defender_id = ?) OR (a.attacker_id = ? AND a.defender_id = ?) ORDER BY a.id DESC LIMIT 8`, p.id, t.id, t.id, p.id);
-    send(req, res, t.name, html`<p>${G.rankOf(nw)} · net worth <b>${G.money(nw)}</b> · in <b>${t.city}</b>${t.family_name ? html` · <a href="/family/${t.family_id}">${t.family_name}</a> family` : ''} · ${G.num(t.kills)} kills${G.isProtected(t, req.now) ? ' · under protection' : ''}</p>
+    send(req, res, t.name, html`${t.is_bot ? html`<p class="note">${t.name} is an AI player. They collect, hire, travel and hit people like anyone else, and they take revenge.</p>` : ''}<p>${G.rankOf(nw)} · net worth <b>${G.money(nw)}</b> · in <b>${t.city}</b>${t.family_name ? html` · <a href="/family/${t.family_id}">${t.family_name}</a> family` : ''} · ${G.num(t.kills)} kills${G.isProtected(t, req.now) ? ' · under protection' : ''}</p>
       ${t.id !== p.id ? html`
       <h2>Attack</h2>
       ${canHit === true || (maxed && typeof canHit === 'string' && canHit.includes('maxed')) ? html`
         <p class="muted">Your attack strength: ${G.num(G.force(p, 'atk').power)}. You can't see their defense; a raid tells you how it went.</p>
         <div class="attacks">${Object.keys(G.ATTACKS).map((k) => html`<form method="post" action="/attack/${t.id}" class="box"><input type="hidden" name="kind" value="${k}"><b>${G.ATTACKS[k].name}</b><small>${G.ATTACKS[k].desc} ${G.ATTACKS[k].turns} turns.</small><button ${maxed && k !== 'driveby' ? raw('disabled') : ''}>Go</button></form>`)}</div>`
         : html`<p class="muted">${canHit}</p>`}
-      <h2>Send a message</h2>
-      <form method="post" action="/messages/send" class="box"><input type="hidden" name="to" value="${t.id}"><textarea name="body" rows="3" maxlength="2000" required></textarea><button>Send</button></form>
+      ${t.is_bot ? '' : html`<h2>Send a message</h2>
+      <form method="post" action="/messages/send" class="box"><input type="hidden" name="to" value="${t.id}"><textarea name="body" rows="3" maxlength="2000" required></textarea><button>Send</button></form>`}
       ${attacks.length ? html`<h2>History between you</h2><ul class="events">${attacks.map((a) => html`<li><span class="muted">${ago(a.created_at, req.now)}</span> ${a.attacker} hit ${a.defender} with ${G.withNoun(a.kind)} and ${a.won ? 'won' : 'lost'}.</li>`)}</ul>` : ''}` : ''}`);
   });
 
@@ -401,7 +409,7 @@ function createApp(db, opts = {}) {
     const sent = db.all('SELECT m.*, p.name FROM messages m JOIN players p ON p.id = m.to_id WHERE m.from_id = ? ORDER BY m.id DESC LIMIT 20', p.id);
     db.run('UPDATE messages SET seen = 1 WHERE to_id = ? AND seen = 0', p.id);
     req.ctx.counts.messages = 0;
-    const others = db.all('SELECT id, name FROM players WHERE round_id = ? AND id != ? ORDER BY name', p.round_id, p.id);
+    const others = db.all('SELECT id, name FROM players WHERE round_id = ? AND id != ? AND is_bot = 0 ORDER BY name', p.round_id, p.id);
     send(req, res, 'Messages', html`
       <form method="post" action="/messages/send" class="box"><label>To <select name="to">${others.map((o) => html`<option value="${o.id}">${o.name}</option>`)}</select></label>
         <textarea name="body" rows="3" maxlength="2000" required></textarea><button>Send</button></form>
@@ -418,17 +426,17 @@ function createApp(db, opts = {}) {
   app.get('/rankings', needPlayer, (req, res) => {
     const p = req.ctx.player;
     const list = roster(p.round_id).slice(0, 25);
-    const killers = db.all('SELECT name, kills FROM players WHERE round_id = ? AND kills > 0 ORDER BY kills DESC LIMIT 10', p.round_id);
+    const killers = db.all('SELECT name, kills, is_bot FROM players WHERE round_id = ? AND kills > 0 ORDER BY kills DESC LIMIT 10', p.round_id);
     const fams = db.all('SELECT * FROM families WHERE round_id = ?', p.round_id);
     for (const f of fams) f.nw = G.familyNetworth(db, f.id);
     fams.sort((a, b) => b.nw - a.nw);
-    const past = db.all('SELECT r.round_id, r.name, r.family, r.networth FROM round_results r WHERE r.place = 1 ORDER BY r.round_id DESC LIMIT 10');
+    const past = db.all('SELECT r.round_id, r.name, r.family, r.networth, r.is_bot FROM round_results r WHERE r.place = 1 ORDER BY r.round_id DESC LIMIT 10');
     send(req, res, 'Rankings', html`<div class="cols">
-      <section class="box"><h2>Richest</h2><ol>${list.map((x) => html`<li>${x.name}: ${G.money(x.nw)}</li>`)}</ol></section>
-      <section class="box"><h2>Deadliest</h2>${killers.length ? html`<ol>${killers.map((x) => html`<li>${x.name}: ${G.num(x.kills)} kills</li>`)}</ol>` : html`<p class="muted">No blood spilled yet.</p>`}</section>
+      <section class="box"><h2>Richest</h2><ol>${list.map((x) => html`<li>${x.name}${aiTag(x)}: ${G.money(x.nw)}</li>`)}</ol></section>
+      <section class="box"><h2>Deadliest</h2>${killers.length ? html`<ol>${killers.map((x) => html`<li>${x.name}${aiTag(x)}: ${G.num(x.kills)} kills</li>`)}</ol>` : html`<p class="muted">No blood spilled yet.</p>`}</section>
       <section class="box"><h2>Families</h2>${fams.length ? html`<ol>${fams.map((f) => html`<li>${f.name}: ${G.money(f.nw)}, ${G.num(f.kills)} kills</li>`)}</ol>` : html`<p class="muted">No families yet.</p>`}</section>
     </div>
-    ${past.length ? html`<h2>Past round winners</h2><ul>${past.map((r) => html`<li>Round ${r.round_id}: ${r.name}${r.family ? ` (${r.family})` : ''}, ${G.money(r.networth)}</li>`)}</ul>` : ''}`);
+    ${past.length ? html`<h2>Past round winners</h2><ul>${past.map((r) => html`<li>Round ${r.round_id}: ${r.name}${aiTag(r)}${r.family ? ` (${r.family})` : ''}, ${G.money(r.networth)}</li>`)}</ul>` : ''}`);
   });
 
   app.get('/guide', (req, res) => send(req, res, 'How to play', guide()));
@@ -443,6 +451,7 @@ function createApp(db, opts = {}) {
     <h2>Attacking</h2><p>You can hit players in your own city whose net worth is between half and four times yours. A raid steals cash on hand, extortion kills earners, hitting the armory steals guns and hitting the drug lab steals drugs. A drive-by needs cars, steals nothing, but kills lots of muscle. Nobody can lose more than ${Math.round(c.maxHourlyLoss * 100)}% of their net worth per hour to raids; once that's hit they're "maxed" and only drive-bys work. If someone hits you, you can take revenge on them for 24 hours whatever their net worth.</p>
     <h2>Staying safe</h2><p>Keep cash in your <b>safebox</b>, which raids can't touch. It holds up to a quarter of your net worth. New players get ${c.protectionHours} hours of protection; you can leave it early.</p>
     <h2>Families</h2><p>Start a family for ${G.money(c.familyCost)} or ask to join one. Family members can't hit each other, share a private board, and defend 20% harder when they're in the family's home city. Families are ranked by combined net worth and kills.</p>
+    <h2>AI players</h2><p>Players marked <span class="ai">AI</span> are run by the game. They collect, hire, travel between cities and hit whoever looks weak, and they take revenge when you hit them, so there's always someone to fight even when your friends are offline.</p>
     <h2>Travel</h2><p>There are ${G.CITIES.length} cities. Moving your crew costs cash and 5 turns. Go where your targets are, or home to your family.</p>
     </div>`;
   }
@@ -453,8 +462,9 @@ function createApp(db, opts = {}) {
   const needAdmin = (req, res, next) => (req.ctx.user && req.ctx.user.is_admin ? next() : res.redirect('/'));
   app.get('/admin', needAdmin, (req, res) => {
     const r = req.ctx.round;
-    const users = db.get('SELECT COUNT(*) AS n FROM users').n;
-    send(req, res, 'Admin', html`<p>${users} accounts. Round ${r.id} ends in ${duration(r.ends_at - req.now)}.</p>
+    const users = db.get('SELECT COUNT(*) AS n FROM users WHERE is_bot = 0').n;
+    const botCount = db.get('SELECT COUNT(*) AS n FROM players WHERE round_id = ? AND is_bot = 1', r.id).n;
+    send(req, res, 'Admin', html`<p>${users} accounts. Round ${r.id} ends in ${duration(r.ends_at - req.now)}. ${botCount} AI players this round (set with <code>BOTS</code>; skill <code>BOT_SKILL</code> = ${G.CONFIG.botSkill}).</p>
       <form method="post" action="/admin/new-round" class="box narrow" onsubmit="return confirm('End this round now and start a new one?')">
         <h2>Start a new round now</h2><p>Ends the current round, records its results and starts fresh.</p>
         <label>Length in days <input type="number" name="days" min="0.01" step="any" value="${G.CONFIG.roundDays}"></label>
@@ -464,7 +474,7 @@ function createApp(db, opts = {}) {
     const days = Number(req.body.days) > 0 ? Number(req.body.days) : G.CONFIG.roundDays;
     db.tx(() => {
       G.finishRound(db, req.ctx.round);
-      G.startRound(db, req.now, days);
+      bots.ensureBots(db, G.startRound(db, req.now, days), req.now);
     });
     flash(res, 'ok', 'New round started.');
     res.redirect(303, '/');

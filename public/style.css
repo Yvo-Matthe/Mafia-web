@@ -143,6 +143,18 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 table.wide { margin-bottom: 10px; }
 tr.me td { background: rgba(227, 180, 72, 0.08); }
 .hot { color: var(--red); font-weight: 600; }
+.ai {
+  display: inline-block;
+  padding: 0 5px;
+  border: 1px solid #4f93e8;
+  border-radius: 4px;
+  color: #8fb9f0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+code { font: 13px ui-monospace, monospace; color: var(--muted); }
 
 /* Event lists */
 ul.events { list-style: none; padding: 0; margin: 0; }

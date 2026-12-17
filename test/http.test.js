@@ -1,5 +1,6 @@
 'use strict';
 // Drives the real web app the way three friends would, through forms and redirects.
+process.env.BOTS = '0'; // this test counts players exactly; AI players get their own test
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { openDb } = require('../src/db');
