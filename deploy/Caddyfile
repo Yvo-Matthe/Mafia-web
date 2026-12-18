@@ -1,0 +1,6 @@
+# Caddy gets and renews an HTTPS certificate for you.
+# Point your domain's DNS at the server, replace the name below, then: sudo caddy run --config deploy/Caddyfile
+# Set SECURE_COOKIES=1 in .env once this is in front of the game.
+mafia.example.com {
+	reverse_proxy 127.0.0.1:3000
+}
